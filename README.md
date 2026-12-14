@@ -11,10 +11,8 @@ imaging.
 Build this extension by following [the usual procedure for Slicer
 extensions](https://slicer.readthedocs.io/en/latest/developer_guide/extensions.html#build-an-extension).
 
-This project is licensed under the GNU Affero General Public License (AGPL).
-Please note that this is a copyleft license and may impose restrictions on
-combined works. Users intending to integrate this extension into their own
-projects should review AGPL compatibility and obligations.
+This project is licensed under the Apache License 2.0. See
+[LICENSE.txt](LICENSE.txt) for the full text.
 
 For more information, please visit: [Openwater Early Access
 Systems](https://www.openwater.health/early-access-systems)

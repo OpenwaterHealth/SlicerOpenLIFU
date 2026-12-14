@@ -4,7 +4,7 @@ This file provides guidance for AI coding agents and other automated development
 
 ## Project Overview
 
-SlicerOpenLIFU is a 3D Slicer extension for Openwater's OpenLIFU (Low Intensity Focused Ultrasound) research platform. It provides a GUI for focused ultrasound treatment planning, simulation, and hardware control. Licensed under AGPL.
+SlicerOpenLIFU is a 3D Slicer extension for Openwater's OpenLIFU (Low Intensity Focused Ultrasound) research platform. It provides a GUI for focused ultrasound treatment planning, simulation, and hardware control. Licensed under Apache-2.0.
 
 The extension depends on the `openlifu` Python library from the [`openlifu-python`](https://github.com/OpenwaterHealth/openlifu-python) repository (formerly named `OpenLIFU-python`), which provides the core computational engine (beamforming, simulation via k-Wave, data model classes). SlicerOpenLIFU wraps `openlifu` objects with Slicer UI, visualization, and persistence.
 
