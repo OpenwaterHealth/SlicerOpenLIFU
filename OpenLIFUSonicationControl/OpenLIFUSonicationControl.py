@@ -309,6 +309,7 @@ class OpenLIFUSonicationControlWidget(ScriptedLoadableModuleWidget, VTKObservati
         self._bridge_connections = [
             (self.logic.qt_signals.runProgressUpdated, self.updateRunProgressBar),
             (self.logic.qt_signals.finishScanning, self.onRunCompleted),
+            (self.logic.qt_signals.runInterrupted, self.onRunInterrupted),
         ]
         for signal, callback in self._bridge_connections:
             signal.connect(callback)
@@ -562,6 +563,27 @@ class OpenLIFUSonicationControlWidget(ScriptedLoadableModuleWidget, VTKObservati
         except LIFUError as e:
             _display_lifu_error(e, "stopping sonication")
         self.updateAllButtonsEnabled()
+
+    @display_errors
+    def onRunInterrupted(self, descriptor: str):
+        """A device disconnected (lost power or its cable) while a run was in progress. End the
+        run, tell the user, and offer to save it as an aborted run."""
+        logging.debug(f" onRunInterrupted() called with descriptor={descriptor}")
+        self.logic.interrupt()
+        self.ui.runHardwareStatusLabel.setProperty("text", "Run interrupted: device disconnected.")
+        self.updateAllButtonsEnabled()
+        slicer.util.errorDisplay(
+            f"The connection to the {descriptor} device was lost while the sonication was running.\n\n"
+            "The run has been stopped. Check the device power and cables, wait for the device to "
+            "reconnect, then send the solution again before starting another run.",
+            windowTitle="Sonication interrupted",
+        )
+        runCompleteDialog = OnRunCompletedDialog(False)
+        returncode, run_parameters = runCompleteDialog.customexec_()
+        if returncode:
+            run_parameters['note'] = "Run interrupted: device disconnected. " + run_parameters['note']
+            self.logic.create_openlifu_run(run_parameters)
+        self.updateWorkflowControls()
 
     @display_errors
     def onDeviceConnected(self):
@@ -875,6 +897,7 @@ class _LIFUBridge(qt.QObject):
     # Output UI signals (Widget connects to these)
     runProgressUpdated = qt.Signal(float) # Expecting pulse_train_percent as float
     finishScanning = qt.Signal(bool)  # Signal to indicate that scanning is finished
+    runInterrupted = qt.Signal(str)  # A device (descriptor) disconnected while a run was in progress
 
 class OpenLIFUSonicationControlLogic(ScriptedLoadableModuleLogic):
 
@@ -915,6 +938,11 @@ class OpenLIFUSonicationControlLogic(ScriptedLoadableModuleLogic):
 
         self._running : bool = False
         """Whether sonication is currently running. Do not set this directly -- use the `running` property."""
+
+        self._run_end_handled : bool = True
+        """Whether the end of the current run has already been reported (completed, aborted or
+        interrupted). Guards against reporting the same run twice, for example when the device
+        reports STOPPED in response to an abort."""
 
         self._sonication_run_complete : bool = False
         """Whether sonication finished running till completion. Do not set this directly -- use the `sonication_run_complete` property.
@@ -1328,6 +1356,12 @@ class OpenLIFUSonicationControlLogic(ScriptedLoadableModuleLogic):
             return
         logging.info(f"❌ DISCONNECTED: {descriptor} from port {port}")
         self._dispatch_device_disconnected()
+        if self.running and not self._run_end_handled:
+            # A device that has lost power or its connection never reports
+            # STOPPED, so the run would otherwise stay "in progress" forever.
+            self._run_end_handled = True
+            logging.error(f"{descriptor} disconnected while a sonication run was in progress.")
+            self.qt_signals.runInterrupted.emit(descriptor)
     
     def on_lifu_data_received(self, descriptor, message):
         """Called when the LIFUInterface receives data from the hardware.
@@ -1350,7 +1384,11 @@ class OpenLIFUSonicationControlLogic(ScriptedLoadableModuleLogic):
                         import openlifu_sdk
 
                         self.cur_lifu_interface.set_status(openlifu_sdk.LIFUInterfaceStatus.STATUS_FINISHED)
-                        self.qt_signals.finishScanning.emit(True)  # Signal that scanning is finished
+                        # Only a run that is still in progress can complete. A STOPPED
+                        # report that follows an abort or an interruption is not a completion.
+                        if self.running and not self._run_end_handled:
+                            self._run_end_handled = True
+                            self.qt_signals.finishScanning.emit(True)  # Signal that scanning is finished
                     else:
                         #update status
                         import openlifu_sdk
@@ -1378,6 +1416,7 @@ class OpenLIFUSonicationControlLogic(ScriptedLoadableModuleLogic):
 
         # ---- Start the run ----
         self.running = True
+        self._run_end_handled = False
 
         started = False
         try:
@@ -1390,7 +1429,21 @@ class OpenLIFUSonicationControlLogic(ScriptedLoadableModuleLogic):
             # exception itself is allowed to propagate to the caller, which is
             # responsible for surfacing it (typically via _display_lifu_error).
             if not started:
+                self._run_end_handled = True
                 self.running = False
+
+    def interrupt(self) -> None:
+        """End a run whose device connection was lost. The device may be unreachable, so
+        stopping it is best effort; the app state is returned to "not running" regardless."""
+        logging.debug("Logic.interrupt() called")
+        self._run_end_handled = True
+        self.running = False
+        if self.cur_lifu_interface is None:
+            return
+        try:
+            self.cur_lifu_interface.stop_sonication()
+        except Exception as e: # the device is gone; there is nothing further to do
+            logging.warning(f"Could not stop sonication after the connection was lost: {e}")
 
     def stop(self):
         logging.debug("Logic.stop() called")
@@ -1411,6 +1464,9 @@ class OpenLIFUSonicationControlLogic(ScriptedLoadableModuleLogic):
         # Assumes that the sonication control algorithm will have a callback function to abort run, 
         # that callback can be called here. 
         
+        # The device reports STOPPED in response; that must not count as a completed run.
+        self._run_end_handled = True
+
         # STOP SONICATION on HARDWARE
         self.cur_lifu_interface.stop_sonication()
         
