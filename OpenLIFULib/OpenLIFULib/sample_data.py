@@ -1,4 +1,5 @@
 # Standard library imports
+import json
 import os
 import sys
 import tempfile
@@ -14,6 +15,11 @@ STARTER_DATABASE_TAG = "openlifu-v0.22"
 # Recheck against the archive contents when updating to a new release.
 SAMPLE_DATABASE_MAX_RELATIVE_PATH_LENGTH = 151
 STARTER_DATABASE_MAX_RELATIVE_PATH_LENGTH = 62
+
+# The administrator login that ships in the pinned database archives, as documented in
+# their README. Recheck against users/users.json when updating to a new release.
+SAMPLE_DATABASE_ADMIN_USERNAME = "sample_admin"
+SAMPLE_DATABASE_ADMIN_PASSWORD = "SampleAdmin123"
 
 SAMPLE_DATABASE_WORK_DIR_PREFIX = ".ol-"
 SAMPLE_DATABASE_EXTRACTION_DIR_NAME = "x"
@@ -59,6 +65,30 @@ class SampleDatabaseSetupCanceled(Exception):
 def raise_if_canceled(cancel_callback: Optional[Callable[[], bool]]) -> None:
     if cancel_callback is not None and cancel_callback():
         raise SampleDatabaseSetupCanceled("Sample database setup canceled.")
+
+
+def database_lists_user(path: Path, user_id: str) -> bool:
+    """Check whether a database's user index lists a user. Only listed users can log in."""
+    try:
+        index = json.loads((Path(path) / "users" / "users.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    user_ids = index.get("user_ids") if isinstance(index, dict) else None
+    return isinstance(user_ids, list) and user_id in user_ids
+
+
+def sample_database_login_hint(path: Optional[Path] = None) -> Optional[str]:
+    """Rich text telling the user how to sign in to a newly created sample database.
+
+    Returns None if `path` is given and the database there does not list the
+    advertised user, so that a login that cannot work is never advertised.
+    """
+    if path is not None and not database_lists_user(path, SAMPLE_DATABASE_ADMIN_USERNAME):
+        return None
+    return (
+        f"To get started, sign in with username <b>{SAMPLE_DATABASE_ADMIN_USERNAME}</b>"
+        f" and password <b>{SAMPLE_DATABASE_ADMIN_PASSWORD}</b>."
+    )
 
 
 def path_is_openlifu_database_root(path: Path) -> bool:

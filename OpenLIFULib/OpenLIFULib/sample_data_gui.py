@@ -503,7 +503,7 @@ class SampleDatabaseSetupController:
 
         self._reset_output_state()
         if not self.suppress_dialogs_for_testing:
-            self.show_sample_database_setup_info()
+            self.show_sample_database_setup_info(path)
 
     def _disconnect_process_signals(self, process) -> None:
         for signal, slot in (
@@ -548,7 +548,7 @@ class SampleDatabaseSetupController:
     def open_external_url(url: str) -> bool:
         return qt.QDesktopServices.openUrl(qt.QUrl(url))
 
-    def show_sample_database_setup_info(self) -> None:
+    def show_sample_database_setup_info(self, path: Optional[Path] = None) -> None:
         title = "Starter Database Ready" if self._display_name == "starter database" else "Sample Database Ready"
 
         message_box = qt.QMessageBox(self.parent)
@@ -556,10 +556,11 @@ class SampleDatabaseSetupController:
         message_box.setWindowTitle(title)
         message_box.setText(f"The OpenLIFU {self._display_name} has been created and connected.")
         if get_guided_mode_state():
+            login_hint = sample_data.sample_database_login_hint(path)
             message_box.setInformativeText(
-                "To get started, sign in with username <b>example_admin</b> and password <b>example</b>."
-                "<br><br>"
-                "More details are available in the database README."
+                f"{login_hint}<br><br>More details are available in the database README."
+                if login_hint else
+                "Sign-in details are available in the database README."
             )
             message_box.setTextFormat(qt.Qt.RichText)
             message_box.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
