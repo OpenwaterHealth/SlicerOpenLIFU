@@ -51,4 +51,6 @@ if(BUILD_TESTING)
   set_tests_properties(py_OpenLIFUDependencyUtils PROPERTIES
     LABELS "transducer-manager"
   )
+  add_test(NAME py_OpenLIFUSampleDataLogin
+    COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/Testing/Python/test_sample_data_login.py)
 endif()
