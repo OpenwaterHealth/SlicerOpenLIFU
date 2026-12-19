@@ -354,6 +354,39 @@ class TransducerManagerTest(unittest.TestCase):
                 self.assertEqual([], self.interface.txdevice.writes)
         self.error_display.assert_not_called()
 
+    def test_device_import_accepts_a_flat_single_module_template(self):
+        body, surface = self._mesh_files(self.root / "template-meshes" / "flat")
+        template = Transducer.gen_matrix_array(
+            id="openlifu_1x400", name="Flat template", nx=2, ny=2, units="mm",
+        )
+        template.frequency = 400e3
+        self.db.write_transducer(template, surface, body)
+        self.interface = FakeInterface([module_config(0)])
+        dialog = self._dialog()
+        with patch.object(dialog, "_choose_template_id") as choose, self._edit_device():
+            dialog.onAddFromDevice(False)
+        choose.assert_not_called()
+        saved = self.db.load_transducer("device", convert_array=False)
+        self.assertIsInstance(saved, TransducerArray)
+        self.assertEqual(["MODULE0"], [m.attrs["hwid"] for m in saved.modules])
+        self._assert_meshes_copied("device")
+        self.assertIsInstance(self.db.load_transducer("openlifu_1x400", convert_array=False), Transducer)
+        self.error_display.assert_not_called()
+
+    def test_flat_template_is_rejected_for_two_modules(self):
+        body, surface = self._mesh_files(self.root / "template-meshes" / "flat")
+        template = Transducer.gen_matrix_array(
+            id="openlifu_2x400", name="Flat template", nx=2, ny=2, units="mm",
+        )
+        template.frequency = 400e3
+        self.db.write_transducer(template, surface, body)
+        self.interface = FakeInterface([module_config(0), module_config(1)])
+        dialog = self._dialog()
+        with self._edit_device():
+            self._assert_action_rejected(dialog.onAddFromDevice)
+        self.assertNotIn("device", self.db.get_transducer_ids())
+        self.assertEqual([], self.interface.txdevice.writes)
+
     def test_cancel_device_edit_does_not_save_or_write_hardware(self):
         template = self._write_template(2)
         self.interface = FakeInterface([module_config(0), module_config(1)])
