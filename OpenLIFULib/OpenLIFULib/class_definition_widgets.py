@@ -1,5 +1,6 @@
 # Standard library imports
 import inspect
+import weakref
 from dataclasses import fields, is_dataclass, MISSING
 from typing import (
     Annotated,
@@ -451,6 +452,15 @@ class DictTableWidget(qt.QWidget):
             self._add_row(str(key), val)
 
 class OpenLIFUAbstractDataclassDefinitionFormWidget(qt.QWidget):
+    # Numeric fields that are expressed in the unit named by another field of the
+    # same dataclass: {dataclass name: {units field: (numeric fields, ...)}}.
+    # Changing such a unit converts the numbers and their limits to match.
+    UNIT_LINKED_FIELDS = {
+        "SimSetup": {"units": ("spacing", "x_extent", "y_extent", "z_extent")},
+        "SinglePoint": {"units": ("target_pressure",)},
+        "Wheel": {"units": ("target_pressure",), "distance_units": ("spoke_radius",)},
+    }
+
     DEFAULT_INT_VALUE = 0
     DEFAULT_INT_RANGE = (-1_000_000, 1_000_000)
     DEFAULT_FLOAT_VALUE = 0.
@@ -542,6 +552,72 @@ class OpenLIFUAbstractDataclassDefinitionFormWidget(qt.QWidget):
 
                 form_layout.addRow(label, widget)
                 self._field_widgets[name] = widget
+
+        # The unit that the current limits of each unit-linked field are expressed in.
+        # Limits are configured for the dataclass default unit.
+        self._unit_basis: dict[str, str] = {}
+        for units_field in self.UNIT_LINKED_FIELDS.get(cls.__name__, {}):
+            units_widget = self._field_widgets.get(units_field)
+            default_unit = dataclass_fields[units_field].default
+            if isinstance(units_widget, qt.QLineEdit) and isinstance(default_unit, str):
+                self._unit_basis[units_field] = default_unit
+                units_widget.editingFinished.connect(self._make_units_edited_slot())
+
+    def _unit_linked_spinboxes(self, units_field: str) -> List[qt.QDoubleSpinBox]:
+        spinboxes = []
+        for name in self.UNIT_LINKED_FIELDS.get(self._cls.__name__, {}).get(units_field, ()):
+            widget = self._field_widgets.get(name)
+            if isinstance(widget, qt.QDoubleSpinBox):
+                spinboxes.append(widget)
+            elif widget is not None: # container for a tuple
+                spinboxes.extend(
+                    child for child in slicer.util.findChildren(widget)
+                    if isinstance(child, qt.QDoubleSpinBox)
+                )
+        return spinboxes
+
+    def _rebase_units(self, units_field: str, new_unit: str, convert_values: bool) -> bool:
+        """Re-express the limits (and optionally the values) of the fields linked to
+        `units_field` in `new_unit`. Returns False if `new_unit` is not a unit that the
+        current one can be converted to, in which case nothing changes."""
+        from openlifu.util.units import getunitconversion
+
+        old_unit = self._unit_basis[units_field]
+        if not new_unit or new_unit == old_unit:
+            return False
+        try:
+            factor = float(getunitconversion(old_unit, new_unit))
+        except Exception: # not a unit, or not the same kind of unit
+            return False
+        if not factor > 0:
+            return False
+        for spinbox in self._unit_linked_spinboxes(units_field):
+            minimum, maximum, value = spinbox.minimum, spinbox.maximum, spinbox.value
+            if convert_values:
+                # Widen first so the converted value is not clamped by the old limits.
+                spinbox.setRange(min(minimum, minimum * factor), max(maximum, maximum * factor))
+                spinbox.setValue(value * factor)
+            spinbox.setRange(minimum * factor, maximum * factor)
+        self._unit_basis[units_field] = new_unit
+        return True
+
+    def _make_units_edited_slot(self):
+        """A slot that refers to this form weakly. A child widget's connection that holds
+        the form itself keeps the form's Python side alive past its deletion, which
+        crashes the application on exit."""
+        weak_self = weakref.ref(self)
+
+        def on_units_edited():
+            form = weak_self()
+            if form is not None:
+                form._on_units_edited()
+
+        return on_units_edited
+
+    def _on_units_edited(self) -> None:
+        """The user finished editing a unit: convert the numbers that are in that unit."""
+        for units_field in self._unit_basis:
+            self._rebase_units(units_field, self._field_widgets[units_field].text.strip(), convert_values=True)
 
     def _create_widget_for_type(self, annotated_type: Any) -> Optional[qt.QWidget]:
         origin = get_origin(annotated_type)
@@ -645,6 +721,11 @@ class OpenLIFUAbstractDataclassDefinitionFormWidget(qt.QWidget):
         Args:
             values: Dictionary mapping attribute names to new values.
         """
+
+        # Incoming values are already in the incoming unit: move only the limits.
+        for units_field in self._unit_basis:
+            if isinstance(values.get(units_field), str):
+                self._rebase_units(units_field, values[units_field].strip(), convert_values=False)
 
         def _set_widget_value(widget: qt.QWidget, value: Any) -> None:
             """
