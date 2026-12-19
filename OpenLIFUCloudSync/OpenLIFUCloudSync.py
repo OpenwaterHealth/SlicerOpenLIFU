@@ -117,6 +117,44 @@ class OpenLIFUCloudSyncWidget(ScriptedLoadableModuleWidget):
         self.updateGUI()
 
 
+# What the sign-in service reports, mapped to what the user should be told.
+_CLOUD_LOGIN_ERROR_MESSAGES = {
+    "INVALID_LOGIN_CREDENTIALS": "The email or password is incorrect.",
+    "INVALID_PASSWORD": "The email or password is incorrect.",
+    "EMAIL_NOT_FOUND": "The email or password is incorrect.",
+    "INVALID_EMAIL": "That is not a valid email address.",
+    "MISSING_EMAIL": "Enter the email address of your cloud account.",
+    "MISSING_PASSWORD": "Enter the password of your cloud account.",
+    "USER_DISABLED": "This cloud account has been disabled.",
+    "TOO_MANY_ATTEMPTS_TRY_LATER": "Too many failed attempts. Wait a few minutes and try again.",
+}
+
+
+def describe_cloud_login_error(error: Exception) -> str:
+    """Say why a cloud sign-in failed, in terms the user can act on.
+
+    The text of the underlying exception is never used: it contains the request
+    address, which includes the service API key.
+    """
+    import requests
+
+    if isinstance(error, requests.exceptions.HTTPError) and error.response is not None:
+        code = ""
+        try:
+            code = str(error.response.json()["error"]["message"])
+        except Exception: # the body is not the expected error report
+            pass
+        code = code.split(":")[0].strip() # e.g. "TOO_MANY_ATTEMPTS_TRY_LATER : details"
+        if code in _CLOUD_LOGIN_ERROR_MESSAGES:
+            return _CLOUD_LOGIN_ERROR_MESSAGES[code]
+        return f"The sign-in service refused the request (HTTP {error.response.status_code})."
+    if isinstance(error, requests.exceptions.Timeout):
+        return "The sign-in service did not respond in time. Check the internet connection and try again."
+    if isinstance(error, requests.exceptions.ConnectionError):
+        return "Could not reach the sign-in service. Check the internet connection and try again."
+    return f"Unexpected error ({type(error).__name__})."
+
+
 class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
     def __init__(self):
         ScriptedLoadableModuleLogic.__init__(self)
@@ -352,8 +390,9 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
             self.heartbeatRequestTimer.start()
             return True, "Success"
         except Exception as e:
-            logger.error(f"Login error: {e}")
-            return False, str(e)
+            message = describe_cloud_login_error(e)
+            logger.error(f"Login error: {message}")
+            return False, message
 
     def logout(self):
         self._stopSyncProcess()
