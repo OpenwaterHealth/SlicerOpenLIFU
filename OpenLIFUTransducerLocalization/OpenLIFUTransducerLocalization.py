@@ -3472,8 +3472,35 @@ class OpenLIFUTransducerLocalizationLogic(ScriptedLoadableModuleLogic):
             mtl_data_filepath = data_dir/photoscan_openlifu.mtl_filename,
             on_conflict = on_conflict,
         )
+        if overwrite_photoscan_id is not None:
+            # The saved session must not keep an approval that was given for the previous mesh.
+            self.revoke_saved_transducer_tracking_approval(
+                subject_id = subject_id, session_id = session_id, photoscan_id = photoscan_id,
+            )
 
         return photoscan_openlifu
+
+    def revoke_saved_transducer_tracking_approval(self, subject_id:str, session_id:str, photoscan_id:str) -> bool:
+        """Revoke, in the session as it is saved in the database, any transducer localization approval
+        that was given for a photoscan. Nothing else in the saved session is changed, so unsaved work
+        in the loaded session is not written out by this. Returns whether an approval was revoked."""
+        import openlifu.db.database
+
+        subject = get_cur_db().load_subject(subject_id)
+        session_openlifu = get_cur_db().load_session(subject, session_id)
+        revoked = False
+        for tt_result in session_openlifu.transducer_tracking_results:
+            if tt_result.photoscan_id == photoscan_id and (
+                tt_result.transducer_to_volume_tracking_approved or tt_result.photoscan_to_volume_tracking_approved
+            ):
+                tt_result.transducer_to_volume_tracking_approved = False
+                tt_result.photoscan_to_volume_tracking_approved = False
+                revoked = True
+        if revoked:
+            get_cur_db().write_session(
+                subject, session_openlifu, on_conflict = openlifu.db.database.OnConflictOpts.OVERWRITE,
+            )
+        return revoked
 
     def update_photoscan_approval(self, photoscan_id: str, approval_state: bool) -> None:
         """Updates the approval status of the given photoscan. """
