@@ -99,6 +99,48 @@ class PhotoscanRegenerationTest(unittest.TestCase):
         saved = self.db.load_photoscan(self.SUBJECT_ID, self.SESSION_ID, "12345_0")
         self.assertFalse(saved.photoscan_approved)
 
+    def _save_tracking_results(self, *photoscan_ids):
+        import numpy as np
+        from openlifu.db.session import ArrayTransform, TransducerTrackingResult
+
+        subject = self.db.load_subject(self.SUBJECT_ID)
+        session = self.db.load_session(subject, self.SESSION_ID)
+        session.transducer_tracking_results = [
+            TransducerTrackingResult(
+                photoscan_id=photoscan_id,
+                transducer_to_volume_transform=ArrayTransform(matrix=np.eye(4), units="mm"),
+                photoscan_to_volume_transform=ArrayTransform(matrix=np.eye(4), units="mm"),
+                transducer_to_volume_tracking_approved=True,
+                photoscan_to_volume_tracking_approved=True,
+            )
+            for photoscan_id in photoscan_ids
+        ]
+        self.db.write_session(subject, session, on_conflict="overwrite")
+
+    def _saved_tracking_approvals(self):
+        session = self.db.load_session(self.db.load_subject(self.SUBJECT_ID), self.SESSION_ID)
+        return {
+            result.photoscan_id: (
+                result.transducer_to_volume_tracking_approved, result.photoscan_to_volume_tracking_approved,
+            )
+            for result in session.transducer_tracking_results
+        }
+
+    def test_overwriting_revokes_the_saved_tracking_approval_of_that_photoscan_only(self):
+        self._generate()
+        self._generate()
+        self._save_tracking_results("12345_0", "12345_1")
+        self._generate(overwrite_photoscan_id="12345_0")
+        self.assertEqual(
+            {"12345_0": (False, False), "12345_1": (True, True)}, self._saved_tracking_approvals(),
+        )
+
+    def test_adding_a_photoscan_keeps_saved_tracking_approvals(self):
+        self._generate()
+        self._save_tracking_results("12345_0")
+        self._generate()
+        self.assertEqual({"12345_0": (True, True)}, self._saved_tracking_approvals())
+
     def test_overwriting_a_missing_photoscan_is_refused_before_reconstruction(self):
         with self.assertRaises(ValueError):
             self._generate(overwrite_photoscan_id="12345_7")
