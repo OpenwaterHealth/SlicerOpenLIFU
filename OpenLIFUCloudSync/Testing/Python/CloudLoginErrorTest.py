@@ -93,3 +93,33 @@ class CloudLoginErrorTest(unittest.TestCase):
         self.assertEqual("The email or password is incorrect.", message)
         for line in logs.output:
             self.assertNotIn(SECRET_KEY, line)
+
+    def _assert_key_sent_only_as_a_header(self, post):
+        post.assert_called_once()
+        address = post.call_args.args[0]
+        self.assertNotIn(SECRET_KEY, address)
+        self.assertNotIn("key=", address)
+        self.assertNotIn("params", post.call_args.kwargs)
+        self.assertEqual(SECRET_KEY, post.call_args.kwargs["headers"]["X-Goog-Api-Key"])
+
+    def test_login_keeps_the_api_key_out_of_the_request_address(self):
+        response, _ = http_error(400, service_error("INVALID_LOGIN_CREDENTIALS"))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.logic, "apiKey", SECRET_KEY, create=True))
+            post = stack.enter_context(patch.object(requests, "post", return_value=response))
+            stack.enter_context(self.assertLogs(self.module.logger, level="ERROR"))
+            self.logic.login("someone@example.com", "wrong")
+        self._assert_key_sent_only_as_a_header(post)
+
+    def test_token_refresh_keeps_the_api_key_out_of_the_request_address_and_the_log(self):
+        response, _ = http_error(400, service_error("INVALID_REFRESH_TOKEN"))
+        response.url = "https://securetoken.example/v1/token"
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.logic, "apiKey", SECRET_KEY, create=True))
+            stack.enter_context(patch.object(self.logic, "_cloudTokens", {"refreshToken": "old", "expiresAt": 0}, create=True))
+            post = stack.enter_context(patch.object(requests, "post", return_value=response))
+            logs = stack.enter_context(self.assertLogs(self.module.logger, level="ERROR"))
+            self.logic.refreshCloudToken()
+        self._assert_key_sent_only_as_a_header(post)
+        for line in logs.output:
+            self.assertNotIn(SECRET_KEY, line)

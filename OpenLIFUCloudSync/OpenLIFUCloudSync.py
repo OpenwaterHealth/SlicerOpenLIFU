@@ -349,12 +349,18 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
 
         return self._cloudTokens.get("idToken") if self._cloudTokens else None
 
+    def _api_key_headers(self) -> dict:
+        """The service API key, as a request header. Sent in the request address instead,
+        it is written to the application log by the network library and appears in the
+        text of request errors."""
+        return {"X-Goog-Api-Key": self.apiKey}
+
     def refreshCloudToken(self):
         import requests
 
-        url = f"https://securetoken.googleapis.com/v1/token?key={self.apiKey}"
+        url = "https://securetoken.googleapis.com/v1/token"
         try:
-            r = requests.post(url, data={
+            r = requests.post(url, headers=self._api_key_headers(), data={
                 "grant_type": "refresh_token",
                 "refresh_token": self._cloudTokens['refreshToken']
             }, timeout=5)
@@ -374,9 +380,9 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
             raise RuntimeError("Cloud Sync logic has been cleaned up.")
         import requests
 
-        url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={self.apiKey}"
+        url = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"
         try:
-            r = requests.post(url, json={
+            r = requests.post(url, headers=self._api_key_headers(), json={
                               "email": email, "password": password, "returnSecureToken": True}, timeout=5)
             r.raise_for_status()
             data = r.json()
