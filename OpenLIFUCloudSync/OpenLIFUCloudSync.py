@@ -155,6 +155,27 @@ def describe_cloud_login_error(error: Exception) -> str:
     return f"Unexpected error ({type(error).__name__})."
 
 
+# How many times in a row the sync engine may stop by itself before it is left stopped.
+MAX_SYNC_ENGINE_RESTARTS = 3
+
+
+def sync_engine_python_executable():
+    """The Python interpreter to run the sync engine with, or None if there is none yet.
+
+    `sys.executable` alone is not reliable: for the first moments after the application
+    starts it still names the application itself, which cannot run a script.
+    """
+    import shutil
+    import sys
+
+    python_slicer = shutil.which("PythonSlicer")
+    if python_slicer:
+        return python_slicer
+    if sys.executable and Path(sys.executable).stem.lower().startswith("python"):
+        return sys.executable
+    return None
+
+
 class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
     def __init__(self):
         ScriptedLoadableModuleLogic.__init__(self)
@@ -165,6 +186,8 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
         self._active_runner = None
         self._closed = False
         self._process_connections = []
+        self._syncEngineFailures = 0
+        """How many times in a row the sync engine has stopped by itself."""
         # Instantiate signal bridge
         self.statusHelper = CloudStatusHelper()
 
@@ -206,7 +229,7 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
             return
         logger.info("Heartbeat: Checking Cloud Sync status...")
         token = self.getValidToken()
-        if not self.syncProcess and token:
+        if not self.syncProcess and token and self._syncEngineFailures <= MAX_SYNC_ENGINE_RESTARTS:
             self.attemptAutoStartSync()
 
     def _safeStatusUpdate(self, status):
@@ -240,6 +263,11 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
             logging.error(f"Sync Engine not found at: {scriptPath}")
             return
 
+        python_executable = sync_engine_python_executable()
+        if python_executable is None:
+            logger.warning("Sync not started: no Python interpreter is available yet. Will try again.")
+            return
+
         env = qt.QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONPATH", os.pathsep.join(sys.path))
 
@@ -258,7 +286,7 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
 
         args = [scriptPath, "--db_path", db_dir, "--api_key",
                 self.apiKey, "--refresh_token", refresh_token]
-        self.syncProcess.start(sys.executable, args)
+        self.syncProcess.start(python_executable, args)
         logger.info("Cloud Sync Engine started via QProcess.")
 
     def onProcessOutput(self):
@@ -287,14 +315,31 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
                         f"Logic memory updated with new expiry: {expiry}")
 
                 elif line.startswith("SYNC_COMPLETED_AT:"):
+                    self._syncEngineFailures = 0 # the engine is working
                     timestamp = line.split(":", 1)[1]
                     self.statusHelper.statusChanged.emit("Idle", timestamp)
 
-    def onProcessFinished(self, exitStatus):
+    def onProcessFinished(self, exitStatus, *args):
         if self._closed:
             return
         logger.info(f"Sync Engine stopped. Exit code: {exitStatus}")
-        self._safeStatusUpdate("Sync Stopped")
+        # Stopping the engine on purpose disconnects this slot first, so the engine stopped by
+        # itself. Release it, so that the next heartbeat starts a new one.
+        disconnect_signal_connections(self._process_connections)
+        process = self.syncProcess
+        self.syncProcess = None
+        if process is not None:
+            process.deleteLater()
+        self._syncEngineFailures += 1
+        if self._syncEngineFailures > MAX_SYNC_ENGINE_RESTARTS:
+            logger.error(
+                f"Sync Engine stopped {self._syncEngineFailures} times in a row and will not be"
+                " restarted. Log out of the cloud and back in to try again."
+            )
+            self._safeStatusUpdate("Sync Failed")
+        else:
+            logger.warning("Sync Engine stopped unexpectedly. It will be restarted.")
+            self._safeStatusUpdate("Sync Stopped")
 
     def _stopSyncProcess(self):
         """Stop syncing without disabling future login or heartbeat activity."""
@@ -393,6 +438,7 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
             }
             qt.QSettings().setValue(
                 "OpenLIFU/CloudRefreshToken", data['refreshToken'])
+            self._syncEngineFailures = 0
             self.heartbeatRequestTimer.start()
             return True, "Success"
         except Exception as e:
