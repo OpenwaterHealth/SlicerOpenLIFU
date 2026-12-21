@@ -7,6 +7,7 @@ from pathlib import Path
 import warnings
 import logging
 import random
+import shutil
 import string
 import subprocess
 from subprocess import CalledProcessError
@@ -1906,6 +1907,17 @@ class AddNewPhotoscanDialog(qt.QDialog):
         }
         return (returncode, photoscan_dict)
 
+def missing_external_tool_message(executable: str, tool_name: str) -> Optional[str]:
+    """If an external program this module relies on cannot be found, return a message
+    that names it and says how to install it. Returns None if the program is available."""
+    if shutil.which(executable) is not None:
+        return None
+    return (
+        f"{tool_name} was not found on this computer ('{executable}' is not on the PATH).\n\n"
+        f"Install {tool_name} from the Login page, under \"Install dependencies\", "
+        "then restart the application and try again."
+    )
+
 #
 # OpenLIFUTransducerLocalization
 #
@@ -2351,6 +2363,11 @@ class OpenLIFUTransducerLocalizationWidget(ScriptedLoadableModuleWidget, VTKObse
 
     @display_errors
     def on_transfer_photocollection_from_android_device_clicked(self, checked:bool):
+        missing_tool_message = missing_external_tool_message("adb", "Android Platform Tools")
+        if missing_tool_message is not None:
+            slicer.util.errorDisplay(text=missing_tool_message, windowTitle="Android Platform Tools not found")
+            return
+
         cur_scan_id = self.ui.referenceNumberLineEdit.text
         if len(cur_scan_id) < 1:
             slicer.util.errorDisplay(
@@ -2505,6 +2522,12 @@ class OpenLIFUTransducerLocalizationWidget(ScriptedLoadableModuleWidget, VTKObse
         
     @display_errors
     def onStartPhotoscanGenerationButtonClicked(self, checked:bool):
+        restore_meshroom_path()  # ensure meshroom_batch's directory is on PATH
+        missing_tool_message = missing_external_tool_message("meshroom_batch", "Meshroom")
+        if missing_tool_message is not None:
+            slicer.util.errorDisplay(text=missing_tool_message, windowTitle="Meshroom not found")
+            return
+
         add_slicer_log_handler("MeshRecon", "Mesh reconstruction")
         add_slicer_log_handler("Meshroom", "Meshroom process", use_dialogs=False)
         scan_ids = get_openlifu_data_parameter_node().session_photocollections
