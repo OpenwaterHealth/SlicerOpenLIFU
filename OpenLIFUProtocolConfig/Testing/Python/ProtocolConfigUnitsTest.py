@@ -6,7 +6,10 @@ import unittest
 import qt
 import slicer
 
+from openlifu.bf.apod_methods import MaxAngle, PiecewiseLinear
 from openlifu.bf.focal_patterns import SinglePoint, Wheel
+from openlifu.plan import SolutionAnalysisOptions
+from openlifu.seg.virtual_fit import VirtualFitOptions
 from openlifu.sim import SimSetup
 
 from OpenLIFULib.class_definition_widgets import OpenLIFUAbstractDataclassDefinitionFormWidget
@@ -120,3 +123,71 @@ class ProtocolConfigUnitsTest(unittest.TestCase):
         result = form.get_form_as_class()
         self.assertAlmostEqual(0.5, result.spoke_radius)
         self.assertAlmostEqual(100000, result.target_pressure)
+
+    def test_unit_spelling_in_another_case_is_the_same_unit(self):
+        form = self._form(
+            lambda: OpenLIFUAbstractDataclassDefinitionFormWidget(SinglePoint, None, False),
+            SinglePoint(target_pressure=1.0, units="MPa"),
+        )
+        edit_units(form, "units", "pa")
+        self.assertAlmostEqual(1e6, spinboxes(form, "target_pressure")[0].value)
+        edit_units(form, "units", "kpa")
+        self.assertAlmostEqual(1e3, spinboxes(form, "target_pressure")[0].value)
+        edit_units(form, "units", "Pa")
+        self.assertAlmostEqual(1e6, form.get_form_as_class().target_pressure)
+
+    def test_changing_virtual_fit_units_converts_lengths_but_not_angles(self):
+        form = self._form(
+            lambda: OpenLIFUAbstractDataclassDefinitionFormWidget(VirtualFitOptions, None, False),
+            VirtualFitOptions(),
+        )
+        edit_units(form, "units", "cm")
+        result = form.get_form_as_class()
+        self.assertEqual("cm", result.units)
+        self.assertAlmostEqual(5, result.transducer_steering_center_distance)
+        for limits in result.steering_limits:
+            self.assertAlmostEqual(-5, limits[0])
+            self.assertAlmostEqual(5, limits[1])
+        self.assertAlmostEqual(1.5, result.planefit_dyaw_extent)
+        self.assertAlmostEqual(0.3, result.planefit_dyaw_step)
+        self.assertAlmostEqual(1.5, result.planefit_dpitch_extent)
+        self.assertAlmostEqual(0.3, result.planefit_dpitch_step)
+        self.assertEqual((-10, 150), tuple(result.pitch_range))
+        self.assertEqual((-65, 65), tuple(result.yaw_range))
+        self.assertAlmostEqual(5, result.pitch_step)
+        self.assertAlmostEqual(5, result.yaw_step)
+        self.assertEqual(4, result.top_n_candidates)
+        edit_units(form, "units", "mm")
+        self.assertAlmostEqual(50, form.get_form_as_class().transducer_steering_center_distance)
+
+    def test_changing_analysis_distance_units_converts_the_radii(self):
+        form = self._form(self.module.OpenLIFUSolutionAnalysisOptionsDefinitionFormWidget, SolutionAnalysisOptions())
+        edit_units(form, "distance_units", "mm")
+        result = form.get_form_as_class()
+        self.assertEqual("mm", result.distance_units)
+        self.assertAlmostEqual(2.5, result.mainlobe_radius)
+        self.assertAlmostEqual(5, result.beamwidth_radius)
+        self.assertAlmostEqual(3, result.sidelobe_radius)
+        self.assertAlmostEqual(1, result.sidelobe_zmin)
+        self.assertAlmostEqual(1500, result.standoff_sound_speed)
+        self.assertAlmostEqual(1000, result.ref_density)
+        self.assertEqual((1., 1., 5.), tuple(result.mainlobe_aspect_ratio))
+        edit_units(form, "distance_units", "m")
+        self.assertAlmostEqual(2.5e-3, form.get_form_as_class().mainlobe_radius)
+
+    def test_changing_angle_units_converts_the_apodization_angles(self):
+        form = self._form(
+            lambda: OpenLIFUAbstractDataclassDefinitionFormWidget(MaxAngle, None, False), MaxAngle(max_angle=90.0),
+        )
+        edit_units(form, "units", "rad")
+        self.assertAlmostEqual(1.5707963, form.get_form_as_class().max_angle, places=6)
+        form = self._form(
+            lambda: OpenLIFUAbstractDataclassDefinitionFormWidget(PiecewiseLinear, None, False),
+            PiecewiseLinear(zero_angle=90.0, rolloff_angle=45.0),
+        )
+        edit_units(form, "units", "rad")
+        result = form.get_form_as_class()
+        self.assertAlmostEqual(1.5707963, result.zero_angle, places=6)
+        self.assertAlmostEqual(0.7853982, result.rolloff_angle, places=6)
+        edit_units(form, "units", "deg")
+        self.assertAlmostEqual(45, form.get_form_as_class().rolloff_angle, places=5)

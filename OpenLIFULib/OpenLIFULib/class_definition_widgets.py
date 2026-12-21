@@ -459,6 +459,15 @@ class OpenLIFUAbstractDataclassDefinitionFormWidget(qt.QWidget):
         "SimSetup": {"units": ("spacing", "x_extent", "y_extent", "z_extent")},
         "SinglePoint": {"units": ("target_pressure",)},
         "Wheel": {"units": ("target_pressure",), "distance_units": ("spoke_radius",)},
+        "MaxAngle": {"units": ("max_angle",)},
+        "PiecewiseLinear": {"units": ("zero_angle", "rolloff_angle")},
+        "VirtualFitOptions": {"units": (
+            "transducer_steering_center_distance", "steering_limits",
+            "planefit_dyaw_extent", "planefit_dyaw_step", "planefit_dpitch_extent", "planefit_dpitch_step",
+        )},
+        "SolutionAnalysisOptions": {"distance_units": (
+            "mainlobe_radius", "beamwidth_radius", "sidelobe_radius", "sidelobe_zmin",
+        )},
     }
 
     DEFAULT_INT_VALUE = 0
