@@ -413,7 +413,7 @@ class LoadSubjectDialog(qt.QDialog):
         self._enforceUserPermissions()
 
         # Resize according to desktop size
-        screen = qt.QDesktopWidget().screenGeometry()
+        screen = self.screen().geometry
         self.resize(int(screen.width() * 0.25), int(screen.height() * 0.25))
 
     def updateSubjectsList(self) -> None:
@@ -611,7 +611,7 @@ class LoadSessionDialog(qt.QDialog):
         self.update_sessions_list()
 
         # Resize according to desktop size
-        screen = qt.QDesktopWidget().screenGeometry()
+        screen = self.screen().geometry
         self.resize(int(screen.width() * 0.50), int(screen.height() * 0.25))
 
     def update_sessions_list(self):

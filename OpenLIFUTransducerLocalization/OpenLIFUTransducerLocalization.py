@@ -2132,7 +2132,7 @@ class OpenLIFUTransducerLocalizationWidget(ScriptedLoadableModuleWidget, VTKObse
         # Restrict Scan ID line edit to alphanumeric. Useful tip:
         # The validator should be set in 'self' or else it is removed by the
         # gc and the validator doesn't work
-        self.alphanumericValidator = qt.QRegExpValidator(qt.QRegExp(r"[A-Za-z0-9]+"))
+        self.alphanumericValidator = qt.QRegularExpressionValidator(qt.QRegularExpression(r"[A-Za-z0-9]+"))
         self.ui.referenceNumberLineEdit.setValidator(self.alphanumericValidator)
         # ------------------------------------------
 

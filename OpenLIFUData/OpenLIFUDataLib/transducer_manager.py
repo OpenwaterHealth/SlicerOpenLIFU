@@ -334,7 +334,7 @@ class TransducerPreviewDialog(qt.QDialog):
             raise
 
     def _setup(self) -> None:
-        screen = qt.QDesktopWidget().screenGeometry()
+        screen = self.screen().geometry
         self.resize(int(screen.width() * 0.55), int(screen.height() * 0.55))
         self.setMinimumWidth(700)
         self.setMinimumHeight(450)
@@ -744,7 +744,7 @@ class TransducerManagerDialog(qt.QDialog):
         self.deleteButton.clicked.connect(self.onDelete)
         self.table.doubleClicked.connect(self.onPreview)
 
-        screen = qt.QDesktopWidget().screenGeometry()
+        screen = self.screen().geometry
         self.resize(int(screen.width() * 0.45), int(screen.height() * 0.35))
 
     # ---- LED helpers ----
