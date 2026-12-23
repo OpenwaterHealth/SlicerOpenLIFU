@@ -901,12 +901,24 @@ class TransducerManagerDialog(qt.QDialog):
         self._save_definition(transducer, Path(filepath).parent)
 
     def _load_template(self, template_id: str, user_configs: List[dict]):
-        from openlifu.xdc import TransducerArray
+        from openlifu.xdc import Transducer, TransducerArray
+        from openlifu.xdc.transducer import TransformedTransducer
 
         validate_transducer_id(template_id)
         template = self.db.load_transducer(template_id, convert_array=False)
+        if isinstance(template, Transducer) and len(user_configs) == 1:
+            # Single-module definitions may be stored as a plain transducer
+            # rather than a one-module array. Treat one as a one-module template.
+            template = TransducerArray(
+                id=template.id,
+                name=template.name,
+                modules=[TransformedTransducer.from_transducer(template, transform=np.eye(4))],
+            )
         if not isinstance(template, TransducerArray):
-            raise ValueError(f"Template '{template_id}' must be a transducer array.")
+            raise ValueError(
+                f"Template '{template_id}' is a single transducer, "
+                f"but {len(user_configs)} modules are connected."
+            )
         if len(template.modules) != len(user_configs):
             raise ValueError(
                 f"Template '{template_id}' has {len(template.modules)} modules, "
