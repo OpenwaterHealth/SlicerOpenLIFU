@@ -3,8 +3,11 @@ import slicer
 import time
 import os
 import signal
+import json
 import logging
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 from OpenLIFULib import ensure_python_requirements_for_module_enter
 from OpenLIFULib.util import disconnect_signal_connections, display_errors
 from slicer.ScriptedLoadableModule import *
@@ -404,3 +407,156 @@ class OpenLIFUCloudSyncLogic(ScriptedLoadableModuleLogic):
         self._stopSyncProcess()
         self._cloudTokens = None
         qt.QSettings().remove("OpenLIFU/CloudRefreshToken")
+
+
+class OpenLIFUCloudSyncTest(ScriptedLoadableModuleTest):
+    """
+    This is the test case for your scripted module.
+    Uses ScriptedLoadableModuleTest base class, available at:
+    https://github.com/Slicer/Slicer/blob/main/Base/Python/slicer/ScriptedLoadableModule.py
+    """
+
+    SECRET_KEY = "SECRET-API-KEY"
+    URL = f"https://identitytoolkit.example/v1/accounts:signInWithPassword?key={SECRET_KEY}"
+
+    def setUp(self):
+        # A logic of its own, so that the shared one and its login are left alone.
+        self.logic = OpenLIFUCloudSyncLogic()
+        self.addCleanup(self.logic.cleanup)
+        self.logic.startupTimer.stop()
+
+    def _http_error(self, status_code, payload):
+        """A genuine requests HTTPError, whose text includes the request address."""
+        import requests
+
+        response = requests.Response()
+        response.status_code = status_code
+        response.url = self.URL
+        response.reason = "Bad Request"
+        response._content = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        try:
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as error:
+            return response, error
+        raise AssertionError("expected an HTTP error")
+
+    @staticmethod
+    def _service_error(code):
+        return {"error": {"code": 400, "message": code, "errors": [{"message": code}]}}
+
+    def _assert_safe(self, message):
+        self.assertNotIn(self.SECRET_KEY, message)
+        self.assertNotIn("http", message.lower().replace("(http ", "("))
+        self.assertNotIn("key=", message)
+
+    def test_wrong_credentials_are_reported_as_such(self):
+        for code in ("INVALID_LOGIN_CREDENTIALS", "INVALID_PASSWORD", "EMAIL_NOT_FOUND"):
+            with self.subTest(code=code):
+                _, error = self._http_error(400, self._service_error(code))
+                self.assertIn(self.SECRET_KEY, str(error)) # the raw text is what must not be shown
+                message = describe_cloud_login_error(error)
+                self.assertEqual("The email or password is incorrect.", message)
+                self._assert_safe(message)
+
+    def test_other_known_reasons_have_their_own_message(self):
+        _, error = self._http_error(400, self._service_error("TOO_MANY_ATTEMPTS_TRY_LATER : Access temporarily disabled"))
+        self.assertIn("Too many failed attempts", describe_cloud_login_error(error))
+        _, error = self._http_error(400, self._service_error("USER_DISABLED"))
+        self.assertIn("disabled", describe_cloud_login_error(error))
+
+    def test_unrecognised_responses_do_not_leak_the_address(self):
+        for payload in (self._service_error("SOMETHING_NEW"), {"unexpected": True}, b"<html>not json</html>"):
+            with self.subTest(payload=payload):
+                _, error = self._http_error(503, payload)
+                message = describe_cloud_login_error(error)
+                self.assertIn("503", message)
+                self._assert_safe(message)
+
+    def test_network_problems_say_to_check_the_connection(self):
+        import requests
+
+        for error in (
+            requests.exceptions.ConnectionError(f"Max retries exceeded with url: {self.URL}"),
+            requests.exceptions.Timeout(f"Read timed out: {self.URL}"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                message = describe_cloud_login_error(error)
+                self.assertIn("internet connection", message)
+                self._assert_safe(message)
+
+    def test_any_other_error_is_named_without_its_text(self):
+        message = describe_cloud_login_error(ValueError(f"bad value from {self.URL}"))
+        self.assertIn("ValueError", message)
+        self._assert_safe(message)
+
+    def test_login_returns_and_logs_only_the_plain_message(self):
+        import requests
+
+        response, _ = self._http_error(400, self._service_error("INVALID_LOGIN_CREDENTIALS"))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.logic, "apiKey", self.SECRET_KEY, create=True))
+            post = stack.enter_context(patch.object(requests, "post", return_value=response))
+            logs = stack.enter_context(self.assertLogs(logger, level="ERROR"))
+            success, message = self.logic.login("someone@example.com", "wrong")
+        post.assert_called_once()
+        self.assertFalse(success)
+        self.assertEqual("The email or password is incorrect.", message)
+        for line in logs.output:
+            self.assertNotIn(self.SECRET_KEY, line)
+
+    def _assert_key_sent_only_as_a_header(self, post):
+        post.assert_called_once()
+        address = post.call_args.args[0]
+        self.assertNotIn(self.SECRET_KEY, address)
+        self.assertNotIn("key=", address)
+        self.assertNotIn("params", post.call_args.kwargs)
+        self.assertEqual(self.SECRET_KEY, post.call_args.kwargs["headers"]["X-Goog-Api-Key"])
+
+    def test_login_keeps_the_api_key_out_of_the_request_address(self):
+        import requests
+
+        response, _ = self._http_error(400, self._service_error("INVALID_LOGIN_CREDENTIALS"))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.logic, "apiKey", self.SECRET_KEY, create=True))
+            post = stack.enter_context(patch.object(requests, "post", return_value=response))
+            stack.enter_context(self.assertLogs(logger, level="ERROR"))
+            self.logic.login("someone@example.com", "wrong")
+        self._assert_key_sent_only_as_a_header(post)
+
+    def test_token_refresh_keeps_the_api_key_out_of_the_request_address_and_the_log(self):
+        import requests
+
+        response, _ = self._http_error(400, self._service_error("INVALID_REFRESH_TOKEN"))
+        response.url = "https://securetoken.example/v1/token"
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.logic, "apiKey", self.SECRET_KEY, create=True))
+            stack.enter_context(patch.object(self.logic, "_cloudTokens", {"refreshToken": "old", "expiresAt": 0}, create=True))
+            post = stack.enter_context(patch.object(requests, "post", return_value=response))
+            logs = stack.enter_context(self.assertLogs(logger, level="ERROR"))
+            self.logic.refreshCloudToken()
+        self._assert_key_sent_only_as_a_header(post)
+        for line in logs.output:
+            self.assertNotIn(self.SECRET_KEY, line)
+
+    def test_sync_engine_token_refresh_does_not_expose_the_api_key(self):
+        import io
+        import runpy
+        import requests
+
+        engine = Path(__file__).parent.parent / "bin" / "OpenLIFUCloudSyncCLI.py"
+        arguments = [str(engine), "--db_path", "db", "--api_key", self.SECRET_KEY, "--refresh_token", "old"]
+        error = requests.exceptions.ConnectionError(f"Max retries exceeded with url: {self.URL}")
+        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with (
+            patch("sys.argv", arguments),
+            patch("sys.stdout", output),
+            patch("logging.basicConfig"), # leave the application's logging alone
+            patch("requests.post", side_effect=error) as post,
+            self.assertRaises(SystemExit),
+        ):
+            runpy.run_path(str(engine), run_name="__main__")
+        output.flush()
+        printed = output.buffer.getvalue().decode()
+        self._assert_key_sent_only_as_a_header(post)
+        self.assertIn("TOKEN_REFRESH_FAILED:ConnectionError", printed)
+        self.assertNotIn(self.SECRET_KEY, printed)
