@@ -35,9 +35,9 @@ def main():
 
     def refresh_session():
         nonlocal current_id_token, token_expiry
-        url = f"https://securetoken.googleapis.com/v1/token?key={args.api_key}"
+        url = "https://securetoken.googleapis.com/v1/token"
         try:
-            r = requests.post(url, data={
+            r = requests.post(url, headers={"X-Goog-Api-Key": args.api_key}, data={
                 "grant_type": "refresh_token",
                 "refresh_token": args.refresh_token
             }, timeout=10)
@@ -50,7 +50,9 @@ def main():
             print(f"NEW_EXPIRY:{token_expiry}")
             return True
         except Exception as e:
-            print(f"TOKEN_REFRESH_FAILED:{e}")
+            # The parent process prints this line, so leave out the exception text,
+            # which can contain request details.
+            print(f"TOKEN_REFRESH_FAILED:{type(e).__name__}")
             return False
 
     if not refresh_session():
