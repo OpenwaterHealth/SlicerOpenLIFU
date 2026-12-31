@@ -1,5 +1,6 @@
 # Standard library imports
 from collections import defaultdict
+from contextlib import ExitStack
 import io
 import itertools
 import os
@@ -10,8 +11,10 @@ import random
 import string
 import subprocess
 from subprocess import CalledProcessError
+import sys
 import tempfile
 from typing import Callable, Optional, Tuple, TYPE_CHECKING, List, Dict, Union
+from unittest.mock import patch
 
 # Third-party imports
 import ctk
@@ -2535,6 +2538,24 @@ class OpenLIFUTransducerLocalizationWidget(ScriptedLoadableModuleWidget, VTKObse
             )
         )
 
+        # A photoscan may already have been generated from this photocollection.
+        overwrite_photoscan_id = None
+        existing_photoscan_ids = self.logic.get_photoscan_ids_for_photocollection(
+            subject_id = subject_id, session_id = session_id, photocollection_id = selected_scan_id,
+        )
+        if existing_photoscan_ids:
+            selected_photoscan = self.algorithm_input_widget.get_current_data()["Photoscan"]
+            selected_photoscan_id = selected_photoscan.id if selected_photoscan else None
+            candidate_id = (
+                selected_photoscan_id if selected_photoscan_id in existing_photoscan_ids
+                else existing_photoscan_ids[-1]
+            )
+            choice = self.askHowToRegeneratePhotoscan(candidate_id, selected_scan_id)
+            if choice is None:
+                return
+            if choice == "overwrite":
+                overwrite_photoscan_id = candidate_id
+
         import openlifu.nav.photoscan
         import openlifu.util.assets
 
@@ -2581,6 +2602,7 @@ class OpenLIFUTransducerLocalizationWidget(ScriptedLoadableModuleWidget, VTKObse
                 window_radius = 5 if photoscan_generation_options_dialog.get_sequential_checked() else None,
                 image_selection_settings = photoscan_generation_options_dialog.get_image_selection_settings(),
                 progress_callback = progress_callback,
+                overwrite_photoscan_id = overwrite_photoscan_id,
             )
         except CalledProcessError as e:
             slicer.util.errorDisplay("The underlying Meshroom process encountered an error.", "Meshroom error")
@@ -2589,6 +2611,14 @@ class OpenLIFUTransducerLocalizationWidget(ScriptedLoadableModuleWidget, VTKObse
             self.resetPhotoscanGeneratorProgressDisplay()
 
         data_logic : OpenLIFUDataLogic = slicer.util.getModuleLogic("OpenLIFUData")
+        if overwrite_photoscan_id is not None:
+            # Anything derived from the previous mesh no longer applies.
+            self.revokeTransducerTrackingApprovalIfAny(
+                photoscan_id = overwrite_photoscan_id, reason = "The photoscan was regenerated.",
+            )
+            # Ensure this ID is reloaded from the newly written database files.
+            if overwrite_photoscan_id in data_logic.getParameterNode().loaded_photoscans:
+                data_logic.remove_photoscan(overwrite_photoscan_id)
         data_logic.update_photoscans_affiliated_with_loaded_session()
         self.updateInputOptions()
         self.updateWorkflowControls()
@@ -2598,6 +2628,30 @@ class OpenLIFUTransducerLocalizationWidget(ScriptedLoadableModuleWidget, VTKObse
             slicer.app.processEvents() # Ensure the input options are updated
             self.algorithm_input_widget.set_photoscan_selection(photoscan_openlifu)
             self.onPreviewPhotoscanClicked(checked = True) 
+
+    def askHowToRegeneratePhotoscan(self, existing_photoscan_id: str, photocollection_id: str) -> Optional[str]:
+        """Ask what to do when a photoscan was already generated from a photocollection.
+        Returns "overwrite", "new", or None if the user cancelled."""
+        message_box = qt.QMessageBox(slicer.util.mainWindow())
+        message_box.setIcon(qt.QMessageBox.Question)
+        message_box.setWindowTitle("Photoscan already exists")
+        message_box.setText(
+            f"Photoscan {existing_photoscan_id} was already generated from photocollection {photocollection_id}."
+        )
+        message_box.setInformativeText(
+            "Overwrite it with the new result, or keep it and add the new result as another photoscan?"
+            " Overwriting revokes any tracking approval made with it."
+        )
+        overwrite_button = message_box.addButton("Overwrite", qt.QMessageBox.DestructiveRole)
+        new_button = message_box.addButton("Keep and add new", qt.QMessageBox.AcceptRole)
+        message_box.addButton(qt.QMessageBox.Cancel)
+        message_box.exec_()
+        clicked_button = message_box.clickedButton()
+        if clicked_button == overwrite_button:
+            return "overwrite"
+        if clicked_button == new_button:
+            return "new"
+        return None
 
     def onPreviewPhotoscanClicked(self, checked = False):
 
@@ -3306,6 +3360,19 @@ class OpenLIFUTransducerLocalizationLogic(ScriptedLoadableModuleLogic):
         # Fallback v1: legacy filesystem at /sdcard/DCIM/Camera/
         return self._pull_from_fallback_location_v1(scan_id, temp_path)
 
+    def get_photoscan_ids_for_photocollection(self, subject_id:str, session_id:str, photocollection_id:str) -> List[str]:
+        """IDs of the photoscans that were generated from a photocollection, oldest first.
+        Generated photoscans are named <photocollection id>_<n>."""
+        if get_cur_db() is None:
+            return []
+        generated = []
+        prefix = f"{photocollection_id}_"
+        for photoscan_id in get_cur_db().get_photoscan_ids(subject_id=subject_id, session_id=session_id):
+            suffix = photoscan_id[len(prefix):]
+            if photoscan_id.startswith(prefix) and suffix.isdigit():
+                generated.append((int(suffix), photoscan_id))
+        return [photoscan_id for _, photoscan_id in sorted(generated)]
+
     def generate_photoscan(self,
         subject_id:str,
         session_id:str,
@@ -3315,6 +3382,7 @@ class OpenLIFUTransducerLocalizationLogic(ScriptedLoadableModuleLogic):
         window_radius:Optional[int],
         image_selection_settings:Tuple[str,int],
         progress_callback:Callable[[int,str],None],
+        overwrite_photoscan_id:Optional[str] = None,
     ) -> "openlifu.nav.photoscan.Photoscan":
         """Call mesh reconstruction using openlifu, which should call Meshroom.
 
@@ -3331,9 +3399,15 @@ class OpenLIFUTransducerLocalizationLogic(ScriptedLoadableModuleLogic):
                 If the _mode_ is "num_images" then we will use only every n images, where n is chosen such that the
                     total number of images is the specified _value_.
             progress_callback: A function to be called by the underlying openlifu code when reporting progress
+            overwrite_photoscan_id: ID of an existing photoscan to replace with the result. If None, the
+                result is added as a new photoscan.
         """
         if get_cur_db() is None:
             raise RuntimeError("Cannot generate photoscan without a database connected to write it into.")
+        if overwrite_photoscan_id is not None and overwrite_photoscan_id not in get_cur_db().get_photoscan_ids(
+            subject_id=subject_id, session_id=session_id,
+        ):
+            raise ValueError(f"Cannot overwrite photoscan {overwrite_photoscan_id} because it does not exist.")
         photocollection_filepaths = get_cur_db().get_photocollection_absolute_filepaths(
             subject_id=subject_id,
             session_id=session_id,
@@ -3379,11 +3453,18 @@ class OpenLIFUTransducerLocalizationLogic(ScriptedLoadableModuleLogic):
                 download_masking_model = False,
             )
         photoscan_openlifu.name = f"{subject_id}'s photoscan during session {session_id} for photocollection {photocollection_id}"
-        photoscan_ids = get_cur_db().get_photoscan_ids(subject_id=subject_id, session_id=session_id)
-        for i in itertools.count(): # Assumes a finite number of photoscans :)
-            photoscan_id = f"{photocollection_id}_{i}"
-            if photoscan_id not in photoscan_ids:
-                break
+        import openlifu.db.database
+
+        if overwrite_photoscan_id is not None:
+            photoscan_id = overwrite_photoscan_id
+            on_conflict = openlifu.db.database.OnConflictOpts.OVERWRITE
+        else:
+            photoscan_ids = get_cur_db().get_photoscan_ids(subject_id=subject_id, session_id=session_id)
+            for i in itertools.count(): # Assumes a finite number of photoscans :)
+                photoscan_id = f"{photocollection_id}_{i}"
+                if photoscan_id not in photoscan_ids:
+                    break
+            on_conflict = openlifu.db.database.OnConflictOpts.ERROR
         photoscan_openlifu.id = photoscan_id
         get_cur_db().write_photoscan(
             subject_id = subject_id,
@@ -3392,9 +3473,37 @@ class OpenLIFUTransducerLocalizationLogic(ScriptedLoadableModuleLogic):
             model_data_filepath = data_dir/photoscan_openlifu.model_filename,
             texture_data_filepath = data_dir/photoscan_openlifu.texture_filename,
             mtl_data_filepath = data_dir/photoscan_openlifu.mtl_filename,
+            on_conflict = on_conflict,
         )
+        if overwrite_photoscan_id is not None:
+            # The saved session must not keep an approval that was given for the previous mesh.
+            self.revoke_saved_transducer_tracking_approval(
+                subject_id = subject_id, session_id = session_id, photoscan_id = photoscan_id,
+            )
 
         return photoscan_openlifu
+
+    def revoke_saved_transducer_tracking_approval(self, subject_id:str, session_id:str, photoscan_id:str) -> bool:
+        """Revoke, in the session as it is saved in the database, any transducer localization approval
+        that was given for a photoscan. Nothing else in the saved session is changed, so unsaved work
+        in the loaded session is not written out by this. Returns whether an approval was revoked."""
+        import openlifu.db.database
+
+        subject = get_cur_db().load_subject(subject_id)
+        session_openlifu = get_cur_db().load_session(subject, session_id)
+        revoked = False
+        for tt_result in session_openlifu.transducer_tracking_results:
+            if tt_result.photoscan_id == photoscan_id and (
+                tt_result.transducer_to_volume_tracking_approved or tt_result.photoscan_to_volume_tracking_approved
+            ):
+                tt_result.transducer_to_volume_tracking_approved = False
+                tt_result.photoscan_to_volume_tracking_approved = False
+                revoked = True
+        if revoked:
+            get_cur_db().write_session(
+                subject, session_openlifu, on_conflict = openlifu.db.database.OnConflictOpts.OVERWRITE,
+            )
+        return revoked
 
     def update_photoscan_approval(self, photoscan_id: str, approval_state: bool) -> None:
         """Updates the approval status of the given photoscan. """
@@ -3897,6 +4006,10 @@ class OpenLIFUTransducerLocalizationTest(ScriptedLoadableModuleTest):
     Uses ScriptedLoadableModuleTest base class, available at:
     https://github.com/Slicer/Slicer/blob/main/Base/Python/slicer/ScriptedLoadableModule.py
     """
+
+    SUBJECT_ID = "subject"
+    SESSION_ID = "session"
+    COLLECTION_ID = "12345"
     
     @staticmethod
     def make_random_matrix() -> np.ndarray:
@@ -3915,6 +4028,10 @@ class OpenLIFUTransducerLocalizationTest(ScriptedLoadableModuleTest):
         node.SetName(node_name)
         node.SetMatrixTransformToParent(numpy_to_vtk_4x4(affine))
         return node
+
+    def tearDown(self):
+        # "Reload and Test" does not run cleanups by itself, which would leave patches in place.
+        self.doCleanups()
 
     def _workflow_localization(self):
         """Test running virtual fit and approving results."""
@@ -3964,3 +4081,158 @@ class OpenLIFUTransducerLocalizationTest(ScriptedLoadableModuleTest):
         assert tl_logic.get_photoscan_ids_with_approval() == [selected_photoscan_openlifu.id]
         assert tl_logic.get_photoscan_ids_with_approved_tt_results() == [selected_photoscan_openlifu.id]
         assert tl_logic.get_transducer_tracking_approval(selected_photoscan_openlifu.id) is True
+
+    def _set_up_photoscan_regeneration(self):
+        from openlifu.db import Database, Session, Subject
+
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+        self.root = Path(self.temporary_directory.name)
+        self.db = Database.initialize_empty_database(self.root / "db")
+        subject = Subject(id=self.SUBJECT_ID, name="Subject")
+        self.db.write_subject(subject)
+        self.db.write_session(subject, Session(id=self.SESSION_ID, name="Session", subject_id=self.SUBJECT_ID))
+
+        self.widget = slicer.util.getModuleWidget("OpenLIFUTransducerLocalization")
+        self.logic = self.widget.logic
+        module = sys.modules[type(self.widget).__module__]
+        self.patches = ExitStack()
+        self.addCleanup(self.patches.close)
+        self.patches.enter_context(patch.object(module, "get_cur_db", return_value=self.db))
+        self.patches.enter_context(patch.object(module, "restore_meshroom_path"))
+        self.patches.enter_context(patch.object(
+            self.db, "get_photocollection_absolute_filepaths", return_value=["a.jpg", "b.jpg"],
+        ))
+        self.patches.enter_context(patch("openlifu.nav.photoscan.preprocess_image_paths", side_effect=lambda paths, **_: paths))
+        self.reconstruction_count = 0
+        self.patches.enter_context(patch("openlifu.nav.photoscan.run_reconstruction", side_effect=self._reconstruct))
+
+    def _reconstruct(self, **kwargs):
+        """Stand in for Meshroom: write a mesh whose contents identify this run."""
+        from openlifu.nav.photoscan import Photoscan
+
+        self.reconstruction_count += 1
+        data_dir = self.root / f"reconstruction_{self.reconstruction_count}"
+        data_dir.mkdir()
+        for filename in ("texturedMesh.obj", "material_0.png", "material.mtl"):
+            (data_dir / filename).write_text(f"run {self.reconstruction_count}")
+        photoscan = Photoscan(
+            model_filename="texturedMesh.obj", texture_filename="material_0.png", mtl_filename="material.mtl",
+        )
+        return photoscan, data_dir
+
+    def _generate(self, **kwargs):
+        return self.logic.generate_photoscan(
+            subject_id=self.SUBJECT_ID,
+            session_id=self.SESSION_ID,
+            photocollection_id=self.COLLECTION_ID,
+            meshroom_pipeline="pipeline",
+            image_width=1024,
+            window_radius=5,
+            image_selection_settings=("take_every", 1),
+            progress_callback=lambda percent, description: None,
+            **kwargs,
+        )
+
+    def _ids(self):
+        return self.db.get_photoscan_ids(subject_id=self.SUBJECT_ID, session_id=self.SESSION_ID)
+
+    def _model_text(self, photoscan_id):
+        metadata = Path(self.db.get_photoscan_metadata_filepath(self.SUBJECT_ID, self.SESSION_ID, photoscan_id))
+        return (metadata.parent / "texturedMesh.obj").read_text()
+
+    def test_generating_again_adds_a_photoscan_by_default(self):
+        self._set_up_photoscan_regeneration()
+        first = self._generate()
+        second = self._generate()
+        self.assertEqual("12345_0", first.id)
+        self.assertEqual("12345_1", second.id)
+        self.assertEqual(["12345_0", "12345_1"], self._ids())
+        self.assertEqual("run 1", self._model_text("12345_0"))
+        self.assertEqual("run 2", self._model_text("12345_1"))
+
+    def test_overwriting_replaces_the_mesh_and_keeps_one_entry(self):
+        self._set_up_photoscan_regeneration()
+        self._generate()
+        replaced = self._generate(overwrite_photoscan_id="12345_0")
+        self.assertEqual("12345_0", replaced.id)
+        self.assertEqual(["12345_0"], self._ids())
+        self.assertEqual("run 2", self._model_text("12345_0"))
+        saved = self.db.load_photoscan(self.SUBJECT_ID, self.SESSION_ID, "12345_0")
+        self.assertFalse(saved.photoscan_approved)
+
+    def test_overwriting_resets_the_photoscan_approval(self):
+        self._set_up_photoscan_regeneration()
+        first = self._generate()
+        first.photoscan_approved = True
+        self.db.write_photoscan(self.SUBJECT_ID, self.SESSION_ID, first, on_conflict="overwrite")
+        self._generate(overwrite_photoscan_id="12345_0")
+        saved = self.db.load_photoscan(self.SUBJECT_ID, self.SESSION_ID, "12345_0")
+        self.assertFalse(saved.photoscan_approved)
+
+    def _save_tracking_results(self, *photoscan_ids):
+        import numpy as np
+        from openlifu.db.session import ArrayTransform, TransducerTrackingResult
+
+        subject = self.db.load_subject(self.SUBJECT_ID)
+        session = self.db.load_session(subject, self.SESSION_ID)
+        session.transducer_tracking_results = [
+            TransducerTrackingResult(
+                photoscan_id=photoscan_id,
+                transducer_to_volume_transform=ArrayTransform(matrix=np.eye(4), units="mm"),
+                photoscan_to_volume_transform=ArrayTransform(matrix=np.eye(4), units="mm"),
+                transducer_to_volume_tracking_approved=True,
+                photoscan_to_volume_tracking_approved=True,
+            )
+            for photoscan_id in photoscan_ids
+        ]
+        self.db.write_session(subject, session, on_conflict="overwrite")
+
+    def _saved_tracking_approvals(self):
+        session = self.db.load_session(self.db.load_subject(self.SUBJECT_ID), self.SESSION_ID)
+        return {
+            result.photoscan_id: (
+                result.transducer_to_volume_tracking_approved, result.photoscan_to_volume_tracking_approved,
+            )
+            for result in session.transducer_tracking_results
+        }
+
+    def test_overwriting_revokes_the_saved_tracking_approval_of_that_photoscan_only(self):
+        self._set_up_photoscan_regeneration()
+        self._generate()
+        self._generate()
+        self._save_tracking_results("12345_0", "12345_1")
+        self._generate(overwrite_photoscan_id="12345_0")
+        self.assertEqual(
+            {"12345_0": (False, False), "12345_1": (True, True)}, self._saved_tracking_approvals(),
+        )
+
+    def test_adding_a_photoscan_keeps_saved_tracking_approvals(self):
+        self._set_up_photoscan_regeneration()
+        self._generate()
+        self._save_tracking_results("12345_0")
+        self._generate()
+        self.assertEqual({"12345_0": (True, True)}, self._saved_tracking_approvals())
+
+    def test_overwriting_a_missing_photoscan_is_refused_before_reconstruction(self):
+        self._set_up_photoscan_regeneration()
+        with self.assertRaises(ValueError):
+            self._generate(overwrite_photoscan_id="12345_7")
+        self.assertEqual(0, self.reconstruction_count)
+        self.assertEqual([], self._ids())
+
+    def test_only_photoscans_generated_from_the_photocollection_are_listed(self):
+        self._set_up_photoscan_regeneration()
+        for index in range(11):
+            self._generate()
+        for other_id in ("123450_0", "12345_manual", "imported"):
+            photoscan, data_dir = self._reconstruct()
+            photoscan.id = other_id
+            self.db.write_photoscan(
+                self.SUBJECT_ID, self.SESSION_ID, photoscan,
+                data_dir / "texturedMesh.obj", data_dir / "material_0.png", data_dir / "material.mtl",
+            )
+        listed = self.logic.get_photoscan_ids_for_photocollection(
+            subject_id=self.SUBJECT_ID, session_id=self.SESSION_ID, photocollection_id=self.COLLECTION_ID,
+        )
+        self.assertEqual([f"12345_{index}" for index in range(11)], listed)
